@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>臉部綁定變形 Facial Rig Blendshapes</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:#140f1c;color:#f0eaf8}
+header{padding:18px 16px 6px;max-width:1080px;margin:auto}h1{margin:0;font-size:clamp(22px,5vw,34px)}h1 span{color:#e79bd8}
+.sub{color:#b3a6c9;margin:6px 0 0;line-height:1.6}.wrap{max-width:1080px;margin:auto;padding:12px 16px 28px;display:grid;gap:14px}
+@media(min-width:860px){.wrap{grid-template-columns:1fr 330px}}
+.card{background:#1f1830;border:1px solid #3a2d57;border-radius:16px;padding:14px}
+canvas{width:100%;height:auto;display:block;border-radius:12px;background:radial-gradient(ellipse at 50% 40%,#2a2142,#120d1e 75%)}
+label{display:flex;justify-content:space-between;font-size:13px;color:#cfc2e6;margin:9px 0 2px}label b{color:#e79bd8;font-variant-numeric:tabular-nums}
+input[type=range]{width:100%;accent-color:#d96fc4}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}button{flex:1;padding:10px 8px;border:0;border-radius:10px;background:#d96fc4;color:#2a0a22;font-weight:700;cursor:pointer}
+button.ghost{background:#2e2450;color:#e4d8fa}.presets button{background:#2e2450;color:#f3c6e8;flex:1 1 30%}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:10px}.stat{background:#171126;border-radius:10px;padding:9px;text-align:center}
+.stat b{display:block;font-size:16px;color:#f3c6e8}.stat small{color:#9787b8}
+.note{font-size:13px;color:#b3a6c9;line-height:1.7}code{color:#f3c6e8}
+footer{max-width:1080px;margin:auto;padding:0 16px 30px;color:#8577a3;font-size:12.5px;line-height:1.7}
+</style></head><body>
+<header><h1>臉部綁定變形 <span>Facial Rig Blendshapes</span></h1>
+<p class="sub">每個表情是一組頂點位移（blendshape／morph target），權重線性疊加：<code>v = v₀ + Σ wᵢ·Δᵢ</code>。但純線性混合在組合表情時會塌陷體積——所以需要 corrective shape，在兩個權重同時啟動時以 <code>wᵢ·wⱼ</code> 觸發修正。關掉修正、把「微笑＋閉眼」或「張嘴＋微笑」推滿，比較臉頰與嘴唇的塌陷。</p></header>
+<div class="wrap">
+<section class="card">
+<canvas id="cv" width="640" height="560" aria-label="臉部網格畫布"></canvas>
+<div class="stats">
+<div class="stat"><b id="stArea">–</b><small>臉部面積（相對中性）</small></div>
+<div class="stat"><b id="stMouth">–</b><small>嘴部開口高度</small></div>
+<div class="stat"><b id="stCorr">–</b><small>啟動中的修正量</small></div>
+</div>
+<div class="row presets">
+<button data-preset="joy">😄 喜悅</button><button data-preset="surprise">😲 驚訝</button>
+<button data-preset="anger">😠 憤怒</button><button data-preset="sad">😢 悲傷</button>
+<button data-preset="winkSmile">😉 眨眼微笑</button><button data-preset="neutral">😐 中性</button>
+</div>
+<div class="row"><button id="solve">🎯 求解權重（擬合目標表情）</button><button id="random" class="ghost">隨機目標</button></div>
+<p class="note" id="solveOut">權重求解：給定目標頂點位置，以投影梯度下降解 min‖v₀+ΣwᵢΔᵢ−target‖²、w∈[0,1]——這是表情捕捉把標記點轉成 rig 權重的核心步驟。</p>
+</section>
+<aside class="card" id="sliders">
+<label style="margin-top:2px"><span>啟用 corrective 修正形狀</span><input id="useCorr" type="checkbox" checked></label>
+<p class="note">拖動權重即時變形。網格為 2D 示範臉（橢圓臉型＋五官標記點的高斯影響域），原理與 3D FACS blendshape 相同。</p>
+</aside>
+</div>
+<footer>免責聲明：非營利教育用途，教學示意，合成示範場景。本頁臉部網格與表情皆為程式合成，不涉及任何真人臉部資料或生物辨識。</footer>
+<script>
+'use strict';
+/* ---------- neutral mesh: grid clipped to face oval + feature rings ---------- */
+var COLS=17,ROWS=21,CX=320,CY=285,RX=185,RY=235;
+function buildNeutral(){
+  var verts=[],index={};
+  for(var r=0;r<ROWS;r++)for(var c=0;c<COLS;c++){
+    var u=c/(COLS-1)*2-1,v=r/(ROWS-1)*2-1;
+    /* taper jaw: narrower at bottom */
+    var taper=1-0.34*Math.max(0,v)*Math.max(0,v);
+    var x=CX+u*RX*taper,y=CY+v*RY;
+    var inside=(u*u+v*v)<=1.02;
+    index[r+','+c]=verts.length;verts.push({x:x,y:y,u:u,v:v,inside:inside});}
+  var tris=[];
+  for(var r2=0;r2<ROWS-1;r2++)for(var c2=0;c2<COLS-1;c2++){
+    var a=index[r2+','+c2],b=index[r2+','+(c2+1)],d=index[(r2+1)+','+c2],e=index[(r2+1)+','+(c2+1)];
+    if(verts[a].inside&&verts[b].inside&&verts[d].inside)tris.push([a,b,d]);
+    if(verts[b].inside&&verts[e].inside&&verts[d].inside)tris.push([b,e,d]);}
+  return {verts:verts,tris:tris};
+}
+var NEUTRAL=buildNeutral();
+/* landmarks in canvas coords */
+var LM={browL:[245,205],browR:[395,205],eyeL:[248,245],eyeR:[392,245],nose:[320,320],
+  mouthL:[262,408],mouthR:[378,408],mouthC:[320,412],cheekL:[215,345],cheekR:[425,345],chin:[320,500],jawL:[238,455],jawR:[402,455]};
+function gauss(x,y,cx,cy,s){var dx=x-cx,dy=y-cy;return Math.exp(-(dx*dx+dy*dy)/(2*s*s));}
+/* a shape = list of {at:[x,y],sigma,dx,dy} gaussian displacement lobes */
+function makeDelta(lobes){
+  return NEUTRAL.verts.map(function(v){var dx=0,dy=0;
+    lobes.forEach(function(L){var g=gauss(v.x,v.y,L.at[0],L.at[1],L.sigma);dx+=L.dx*g;dy+=L.dy*g;});
+    return {x:dx,y:dy};});
+}
+var SHAPE_DEFS={
+  smile:{label:'微笑 Smile',lobes:[
+    {at:LM.mouthL,sigma:55,dx:-16,dy:-26},{at:LM.mouthR,sigma:55,dx:16,dy:-26},
+    {at:LM.cheekL,sigma:70,dx:-6,dy:-16},{at:LM.cheekR,sigma:70,dx:6,dy:-16},
+    {at:LM.mouthC,sigma:60,dx:0,dy:-8}]},
+  frown:{label:'皺眉下垂 Frown',lobes:[
+    {at:LM.mouthL,sigma:50,dx:6,dy:22},{at:LM.mouthR,sigma:50,dx:-6,dy:22},
+    {at:LM.mouthC,sigma:55,dx:0,dy:-6}]},
+  browRaise:{label:'挑眉 Brow Raise',lobes:[
+    {at:LM.browL,sigma:60,dx:0,dy:-30},{at:LM.browR,sigma:60,dx:0,dy:-30}]},
+  browDown:{label:'壓眉 Brow Down',lobes:[
+    {at:LM.browL,sigma:55,dx:14,dy:22},{at:LM.browR,sigma:55,dx:-14,dy:22},
+    {at:[320,215],sigma:45,dx:0,dy:14}]},
+  eyeClose:{label:'閉眼 Eye Close',lobes:[
+    {at:LM.eyeL,sigma:42,dx:0,dy:16},{at:LM.eyeR,sigma:42,dx:0,dy:16},
+    {at:[248,262],sigma:36,dx:0,dy:-10},{at:[392,262],sigma:36,dx:0,dy:-10}]},
+  mouthOpen:{label:'張嘴 Mouth Open',lobes:[
+    {at:LM.chin,sigma:85,dx:0,dy:52},{at:LM.jawL,sigma:70,dx:-6,dy:34},{at:LM.jawR,sigma:70,dx:6,dy:34},
+    {at:[320,438],sigma:55,dx:0,dy:38},{at:LM.mouthC,sigma:45,dx:0,dy:-10}]},
+  cheekPuff:{label:'鼓腮 Cheek Puff',lobes:[
+    {at:LM.cheekL,sigma:75,dx:-30,dy:4},{at:LM.cheekR,sigma:75,dx:30,dy:4},
+    {at:LM.mouthL,sigma:45,dx:-8,dy:0},{at:LM.mouthR,sigma:45,dx:8,dy:0}]},
+  noseScrunch:{label:'皺鼻 Nose Scrunch',lobes:[
+    {at:LM.nose,sigma:55,dx:0,dy:-20},{at:[320,285],sigma:45,dx:0,dy:10},
+    {at:LM.browL,sigma:50,dx:8,dy:12},{at:LM.browR,sigma:50,dx:-8,dy:12}]}
+};
+var SHAPE_NAMES=Object.keys(SHAPE_DEFS);
+var SHAPES={};SHAPE_NAMES.forEach(function(n){SHAPES[n]=makeDelta(SHAPE_DEFS[n].lobes);});
+/* correctives: extra delta scaled by w_a*w_b — restores volume linear blending loses */
+var CORRECTIVES=[
+ {a:'smile',b:'eyeClose',label:'微笑×閉眼：抬回臉頰',delta:makeDelta([
+   {at:LM.cheekL,sigma:70,dx:-14,dy:-20},{at:LM.cheekR,sigma:70,dx:14,dy:-20},
+   {at:[248,268],sigma:40,dx:0,dy:-12},{at:[392,268],sigma:40,dx:0,dy:-12}])},
+ {a:'mouthOpen',b:'smile',label:'張嘴×微笑：撐開嘴角體積',delta:makeDelta([
+   {at:LM.mouthL,sigma:60,dx:-22,dy:10},{at:LM.mouthR,sigma:60,dx:22,dy:10},
+   {at:LM.cheekL,sigma:75,dx:-16,dy:6},{at:LM.cheekR,sigma:75,dx:16,dy:6},
+   {at:[320,445],sigma:60,dx:0,dy:16}])},
+ {a:'browDown',b:'noseScrunch',label:'壓眉×皺鼻：眉心隆起',delta:makeDelta([
+   {at:[320,225],sigma:50,dx:0,dy:-12},{at:LM.browL,sigma:50,dx:-8,dy:-8},{at:LM.browR,sigma:50,dx:8,dy:-8}])},
+ {a:'cheekPuff',b:'smile',label:'鼓腮×微笑：腮幫外擴',delta:makeDelta([
+   {at:LM.cheekL,sigma:80,dx:-20,dy:-8},{at:LM.cheekR,sigma:80,dx:20,dy:-8}])}
+];
+function correctiveWeight(wa,wb){return Math.max(0,Math.min(1,wa))*Math.max(0,Math.min(1,wb));}
+function blend(weights,opts){
+  opts=opts||{};var useCorr=opts.corrective!==false;
+  var out=NEUTRAL.verts.map(function(v){return {x:v.x,y:v.y};});
+  SHAPE_NAMES.forEach(function(n){var w=weights[n]||0;if(!w)return;var d=SHAPES[n];
+    for(var i=0;i<out.length;i++){out[i].x+=w*d[i].x;out[i].y+=w*d[i].y;}});
+  var corrTotal=0;
+  if(useCorr)CORRECTIVES.forEach(function(c){
+    var w=correctiveWeight(weights[c.a]||0,weights[c.b]||0);if(!w)return;corrTotal+=w;
+    for(var i=0;i<out.length;i++){out[i].x+=w*c.delta[i].x;out[i].y+=w*c.delta[i].y;}});
+  return {verts:out,correctiveTotal:corrTotal};
+}
+function meshArea(verts){
+  var area=0;
+  NEUTRAL.tris.forEach(function(t){var a=verts[t[0]],b=verts[t[1]],c=verts[t[2]];
+    area+=Math.abs((b.x-a.x)*(c.y-a.y)-(c.x-a.x)*(b.y-a.y))/2;});
+  return area;
+}
+var NEUTRAL_AREA=meshArea(NEUTRAL.verts);
+function nearestVert(x,y){var best=0,bd=1e18;
+  NEUTRAL.verts.forEach(function(v,i){var d=(v.x-x)*(v.x-x)+(v.y-y)*(v.y-y);if(d<bd){bd=d;best=i;}});return best;}
+var IDX={mouthTop:nearestVert(320,398),mouthBottom:nearestVert(320,442),
+  mouthL:nearestVert(262,408),mouthR:nearestVert(378,408),chin:nearestVert(320,500)};
+function mouthOpening(verts){return verts[IDX.mouthBottom].y-verts[IDX.mouthTop].y;}
+/* weight solving: projected gradient descent on min ||v0 + D w - target||^2, w in [0,1] */
+function solveWeights(targetVerts,opts){
+  opts=opts||{};var iters=opts.iterations||600,lr=opts.lr||0.000004;
+  var w={};SHAPE_NAMES.forEach(function(n){w[n]=0;});
+  function loss(){var cur=blend(w,{corrective:false}).verts,s=0;
+    for(var i=0;i<cur.length;i++){var dx=cur[i].x-targetVerts[i].x,dy=cur[i].y-targetVerts[i].y;s+=dx*dx+dy*dy;}
+    return s/cur.length;}
+  for(var it=0;it<iters;it++){
+    var cur=blend(w,{corrective:false}).verts;
+    SHAPE_NAMES.forEach(function(n){var d=SHAPES[n],g=0;
+      for(var i=0;i<cur.length;i++)g+=2*((cur[i].x-targetVerts[i].x)*d[i].x+(cur[i].y-targetVerts[i].y)*d[i].y)/cur.length;
+      w[n]=Math.max(0,Math.min(1,w[n]-lr*g*60));});
+  }
+  return {weights:w,loss:loss()};
+}
+var PRESETS={
+  neutral:{},joy:{smile:0.95,eyeClose:0.55,cheekPuff:0.3,browRaise:0.25},
+  surprise:{browRaise:1,mouthOpen:0.85},anger:{browDown:1,noseScrunch:0.7,frown:0.5},
+  sad:{frown:0.9,browRaise:0.45},winkSmile:{smile:0.8,eyeClose:0.7,cheekPuff:0.2}
+};
+/* ---------- UI ---------- */
+var state={weights:{},corrective:true,targetWeights:null};
+SHAPE_NAMES.forEach(function(n){state.weights[n]=0;});
+var cv=document.getElementById('cv'),ctx=null;
+try{ctx=cv&&cv.getContext?cv.getContext('2d'):null;}catch(e){ctx=null;}
+var slidersEl=document.getElementById('sliders'),sliderEls={};
+SHAPE_NAMES.forEach(function(n){
+  var lab=document.createElement('label');
+  lab.innerHTML='<span>'+SHAPE_DEFS[n].label+'</span><b id="v-'+n+'">0.00</b>';
+  var inp=document.createElement('input');
+  inp.type='range';inp.min='0';inp.max='1';inp.step='0.01';inp.value='0';inp.id='w-'+n;
+  inp.addEventListener('input',function(){state.weights[n]=parseFloat(inp.value);draw();});
+  if(slidersEl){slidersEl.appendChild(lab);slidersEl.appendChild(inp);}
+  sliderEls[n]=inp;});
+function syncSliders(){SHAPE_NAMES.forEach(function(n){
+  if(sliderEls[n])sliderEls[n].value=state.weights[n];
+  var v=document.getElementById('v-'+n);if(v)v.textContent=(state.weights[n]||0).toFixed(2);});}
+function draw(){
+  syncSliders();
+  var res=blend(state.weights,{corrective:state.corrective}),verts=res.verts;
+  var sa=document.getElementById('stArea');if(sa)sa.textContent=(meshArea(verts)/NEUTRAL_AREA).toFixed(3)+'×';
+  var sm=document.getElementById('stMouth');if(sm)sm.textContent=mouthOpening(verts).toFixed(0)+' px';
+  var sc=document.getElementById('stCorr');if(sc)sc.textContent=res.correctiveTotal.toFixed(2);
+  if(!ctx)return;
+  ctx.clearRect(0,0,cv.width,cv.height);
+  /* wireframe */
+  ctx.strokeStyle='rgba(210,170,235,.4)';ctx.lineWidth=1;
+  NEUTRAL.tris.forEach(function(t){ctx.beginPath();
+    ctx.moveTo(verts[t[0]].x,verts[t[0]].y);ctx.lineTo(verts[t[1]].x,verts[t[1]].y);
+    ctx.lineTo(verts[t[2]].x,verts[t[2]].y);ctx.closePath();ctx.stroke();});
+  /* displaced-from-neutral vectors (sampled) */
+  ctx.strokeStyle='rgba(255,190,120,.55)';
+  verts.forEach(function(v,i){if(i%3)return;var n=NEUTRAL.verts[i];
+    if(Math.hypot(v.x-n.x,v.y-n.y)<4)return;
+    ctx.beginPath();ctx.moveTo(n.x,n.y);ctx.lineTo(v.x,v.y);ctx.stroke();});
+  /* features follow nearest verts */
+  function at(x,y){var v=verts[nearestVert(x,y)],n=NEUTRAL.verts[nearestVert(x,y)];
+    return [x+(v.x-n.x),y+(v.y-n.y)];}
+  var eyeOpen=1-(state.weights.eyeClose||0);
+  [[248,245],[392,245]].forEach(function(e){var p=at(e[0],e[1]);
+    ctx.fillStyle='#fff';ctx.beginPath();
+    ctx.ellipse(p[0],p[1],24,Math.max(2,13*eyeOpen),0,0,Math.PI*2);ctx.fill();
+    if(eyeOpen>0.25){ctx.fillStyle='#2a1a3a';ctx.beginPath();
+      ctx.arc(p[0],p[1],7,0,Math.PI*2);ctx.fill();}});
+  ctx.strokeStyle='#3a2a52';ctx.lineWidth=6;ctx.lineCap='round';
+  [[212,200,284,192],[356,192,428,200]].forEach(function(b){
+    var p1=at(b[0],b[1]),p2=at(b[2],b[3]);
+    ctx.beginPath();ctx.moveTo(p1[0],p1[1]);ctx.lineTo(p2[0],p2[1]);ctx.stroke();});
+  var nose=at(320,330);ctx.strokeStyle='rgba(240,220,250,.8)';ctx.lineWidth=3;
+  ctx.beginPath();ctx.moveTo(nose[0],nose[1]-34);ctx.lineTo(nose[0]-9,nose[1]+8);
+  ctx.lineTo(nose[0]+11,nose[1]+10);ctx.stroke();
+  var ml=at(262,408),mr=at(378,408),mt=at(320,398),mb=at(320,442);
+  ctx.fillStyle='rgba(190,70,110,.9)';ctx.beginPath();
+  ctx.moveTo(ml[0],ml[1]);ctx.quadraticCurveTo(mt[0],mt[1]-6,mr[0],mr[1]);
+  ctx.quadraticCurveTo(mb[0],mb[1]+10,ml[0],ml[1]);ctx.fill();
+  if(state.targetWeights){ctx.fillStyle='rgba(140,240,200,.9)';ctx.font='14px system-ui';
+    ctx.fillText('目標表情已設定 → 按「求解權重」',16,26);}
+}
+var corrEl=document.getElementById('useCorr');
+if(corrEl)corrEl.addEventListener('change',function(){state.corrective=!!corrEl.checked;draw();});
+document.querySelectorAll('[data-preset]').forEach(function(b){
+  b.addEventListener('click',function(){var p=PRESETS[b.getAttribute('data-preset')]||{};
+    SHAPE_NAMES.forEach(function(n){state.weights[n]=p[n]||0;});draw();});});
+var randBtn=document.getElementById('random');
+if(randBtn)randBtn.addEventListener('click',function(){
+  state.targetWeights={};SHAPE_NAMES.forEach(function(n){
+    state.targetWeights[n]=Math.random()<0.45?Math.round(Math.random()*100)/100:0;});
+  var out=document.getElementById('solveOut');
+  if(out)out.textContent='已隨機產生目標表情（隱藏權重），按「求解權重」看 solver 能否找回。';
+  draw();});
+var solveBtn=document.getElementById('solve');
+if(solveBtn)solveBtn.addEventListener('click',function(){
+  if(!state.targetWeights){ /* default target: joy */
+    state.targetWeights=Object.assign({},PRESETS.joy);}
+  var target=blend(state.targetWeights,{corrective:false}).verts;
+  var res=solveWeights(target,{iterations:500});
+  state.weights=Object.assign({},res.weights);draw();
+  var out=document.getElementById('solveOut');
+  if(out){var parts=SHAPE_NAMES.filter(function(n){return res.weights[n]>0.03||(state.targetWeights[n]||0)>0.03;})
+      .map(function(n){return SHAPE_DEFS[n].label.split(' ')[0]+' 目標 '+(state.targetWeights[n]||0).toFixed(2)+' → 求解 '+res.weights[n].toFixed(2);});
+    out.textContent='求解完成（平均平方誤差 '+res.loss.toFixed(2)+' px²）：'+parts.join('；');}
+});
+draw();
+window.__app={NEUTRAL:NEUTRAL,SHAPES:SHAPES,SHAPE_NAMES:SHAPE_NAMES,SHAPE_DEFS:SHAPE_DEFS,
+  CORRECTIVES:CORRECTIVES,correctiveWeight:correctiveWeight,blend:blend,meshArea:meshArea,
+  NEUTRAL_AREA:NEUTRAL_AREA,mouthOpening:mouthOpening,solveWeights:solveWeights,
+  makeDelta:makeDelta,gauss:gauss,PRESETS:PRESETS,state:state,IDX:IDX};
+</script></body></html>
